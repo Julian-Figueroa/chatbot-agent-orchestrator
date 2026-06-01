@@ -3,6 +3,7 @@ import time
 from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+from prometheus_fastapi_instrumentator import Instrumentator
 import gradio as gr
 
 from app.graph.graph import research_graph, write_graph
@@ -22,6 +23,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+Instrumentator().instrument(app).expose(app)
 
 # Application-level session store — holds research state between the two phases
 session_store: dict = {}
@@ -48,10 +50,12 @@ async def start_research(topic: str, session_id: str):
     }
     t0 = time.time()
     try:
-        result = await asyncio.wait_for(
-            research_graph.ainvoke(initial_state),
-            timeout=60.0,
-        )
+        # result = await asyncio.wait_for(
+        #     research_graph.ainvoke(initial_state),
+        #     timeout=60.0,
+        # )
+        result = await research_graph.ainvoke(initial_state)
+
     except asyncio.TimeoutError:
         graph_run_duration.observe(time.time() - t0)
         return [], 0.0, "Research timed out. Please try again."
@@ -68,8 +72,8 @@ async def start_research(topic: str, session_id: str):
 
     if not result.get("approved"):
         return srcs, score, result.get("draft", "Not enough sources found.")
-
-    return srcs, score, None  # None = graph is ready, waiting for user approval
+    else:
+        return srcs, score, None  # None"
 
 
 # ---------------------------------------------------------------------------
@@ -99,67 +103,52 @@ async def approve_and_continue(session_id: str) -> str:
 # Gradio UI
 # ---------------------------------------------------------------------------
 
-with gr.Blocks(title="Agent Orchestrator - Study Planner") as demo:
-    gr.Markdown("# Agent Orchestrator: AI Study Planner")
+with gr.Blocks(title="Agent Orchestrator - Study Planner", theme=gr.themes.Soft()) as demo:
+    gr.Markdown("# 🧠 Agent Orchestrator: AI Study Planner")
     gr.Markdown(
-        "Enter a topic — agents search in parallel, then wait for your approval before writing the plan."
+        "Enter a topic — agents search in parallel, then **review the sources** before approving the plan."
     )
-
+    
     with gr.Row():
         topic_box = gr.Textbox(
-            label="Topic",
+            label="1. Enter your topic",
             placeholder="How to learn LangGraph in 2026",
             scale=4,
         )
-        search_btn = gr.Button("Search Sources", variant="primary", scale=1)
-
-    sources_box = gr.Textbox(
-        label="Sources Found", interactive=False, lines=8, visible=False
+        search_btn = gr.Button("2. Search Sources", variant="primary", scale=1)
+    
+    # Sección de fuentes (siempre visible, se llena cuando hay datos)
+    gr.Markdown("### 📚 Sources Found")
+    sources_box = gr.Markdown(
+        value="_No sources yet. Click 'Search Sources' to begin._",
+        visible=True,
     )
-    approve_btn = gr.Button(
-        "Approve & Generate Plan", variant="primary", visible=False
-    )
-    output_box = gr.Textbox(
-        label="Study Plan", interactive=False, lines=20, visible=False
-    )
-
-    session_state = gr.State("gradio")
-
-    async def on_search(topic, session_id):
-        srcs, score, early_result = await start_research(topic, session_id)
-
-        if early_result is not None:
-            preview = f"Confidence: {score:.0%}\n\n{early_result}"
-            return (
-                gr.update(value=preview, visible=True),
-                gr.update(visible=False),
-                gr.update(visible=False),
-            )
-
-        preview = f"Confidence: {score:.0%} — {len(srcs)} sources found\n\n" + "\n".join(
-            f"• {s['title']}\n  {s['url']}" for s in srcs
+    
+    # Barra de progreso (feedback visual)
+    progress_status = gr.Markdown("", visible=False)
+    
+    with gr.Row():
+        approve_btn = gr.Button(
+            "3. Approve & Generate Plan", 
+            variant="primary", 
+            visible=False,
+            interactive=True
         )
-        return (
-            gr.update(value=preview, visible=True),
-            gr.update(visible=True),
-            gr.update(visible=False),
+        regenerate_btn = gr.Button(
+            "↻ Regenerate Plan", 
+            variant="secondary", 
+            visible=False,
+            interactive=True
         )
-
-    async def on_approve(session_id):
-        plan = await approve_and_continue(session_id)
-        return gr.update(value=plan, visible=True)
-
-    search_btn.click(
-        on_search,
-        inputs=[topic_box, session_state],
-        outputs=[sources_box, approve_btn, output_box],
+    
+    gr.Markdown("### 📄 Generated Plan")
+    output_box = gr.Markdown(
+        value="_Plan will appear here after approval._",
+        visible=True,
+        elem_id="output_box"
     )
-    approve_btn.click(
-        on_approve,
-        inputs=[session_state],
-        outputs=[output_box],
-    )
-
+    
+    gr.Markdown("### 💡 Examples")
     gr.Examples(
         examples=[
             "How to learn LangGraph in 2026",
@@ -168,7 +157,87 @@ with gr.Blocks(title="Agent Orchestrator - Study Planner") as demo:
         ],
         inputs=topic_box,
     )
-
+    
+    session_state = gr.State("gradio")
+    
+    async def on_search(topic, session_id):
+        # Mostrar progreso
+        yield (
+            gr.update(value="🔍 **Searching for sources...**", visible=True),  # progress
+            gr.update(visible=False),  # approve_btn oculto
+            gr.update(value="_Searching..._"),  # sources_box
+            gr.update(visible=False),  # regenerate_btn
+            gr.update(value="_Waiting for sources..._"),  # output_box
+        )
+        
+        srcs, score, early_result = await start_research(topic, session_id)
+        
+        if early_result is not None:
+            # Error o confianza baja
+            yield (
+                gr.update(visible=False),
+                gr.update(visible=False),
+                gr.update(value=f"❌ **Confidence: {score:.0%}**\n\n{early_result}"),
+                gr.update(visible=False),
+                gr.update(value="❌ Could not generate plan. Please try a different topic."),
+            )
+            return
+        
+        # Mostrar fuentes encontradas
+        sources_text = f"**Confidence: {score:.0%}** — {len(srcs)} sources found\n\n"
+        for s in srcs[:8]:  # Mostrar máximo 8 fuentes
+            sources_text += f"• **{s['title']}**\n  `{s['url']}`\n\n"
+        
+        if len(srcs) > 8:
+            sources_text += f"\n*... and {len(srcs) - 8} more sources.*"
+        
+        yield (
+            gr.update(visible=False),  # ocultar progreso
+            gr.update(visible=True),   # mostrar approve_btn
+            gr.update(value=sources_text),  # mostrar fuentes
+            gr.update(visible=True),   # mostrar regenerate_btn (opcional)
+            gr.update(value="_Click 'Approve & Generate Plan' to create your study plan._"),
+        )
+    
+    async def on_approve(session_id):
+        # Mostrar feedback de que está generando
+        yield gr.update(value="📝 **Generating your study plan...** (may take 10-20 seconds)")
+        
+        plan = await approve_and_continue(session_id)
+        
+        # Mostrar el plan formateado
+        formatted_plan = f"## 📖 Your Study Plan\n\n{plan}"
+        yield gr.update(value=formatted_plan)
+    
+    async def on_regenerate(session_id):
+        # Regenerar el plan con las mismas fuentes
+        yield gr.update(value="🔄 **Regenerating plan with same sources...**")
+        
+        stored = session_store.get(session_id, {})
+        if not stored:
+            yield gr.update(value="Session expired. Please search again.")
+            return
+        
+        # Ejecutar writer graph nuevamente
+        plan = await approve_and_continue(session_id)  # reutiliza la misma lógica
+        yield gr.update(value=f"## 📖 Your Study Plan (Regenerated)\n\n{plan}")
+    
+    # Conectar eventos
+    search_btn.click(
+        on_search,
+        inputs=[topic_box, session_state],
+        outputs=[progress_status, approve_btn, sources_box, regenerate_btn, output_box],
+    )
+    approve_btn.click(
+        on_approve,
+        inputs=[session_state],
+        outputs=[output_box],
+    )
+    regenerate_btn.click(
+        on_regenerate,
+        inputs=[session_state],
+        outputs=[output_box],
+    )
 
 app = gr.mount_gradio_app(app, demo, path="/")
 

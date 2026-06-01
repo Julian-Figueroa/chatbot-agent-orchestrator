@@ -24,10 +24,16 @@ async def investigator_node(state: State) -> dict:
         f"{topic} practical projects tutorial",
     ]
     batches = await asyncio.gather(*[search_web_async(q, max_results=3) for q in queries])
+    for i, batch in enumerate(batches):
+        print(f"   Batch {i}: {len(batch)} resultados")
+    
     sources = [s for batch in batches for s in batch]
-    msg = AIMessage(content=f"🔍 Researched '{topic}': {len(sources)} sources from {len(queries)} queries")
+    
+    if sources:
+        print(f"   Ejemplo: {sources[0].get('title', 'sin título')[:50]}")
+    
+    msg = AIMessage(content=f"🔍 Researched '{topic}': {len(sources)} sources")
     return {"sources": sources, "messages": [msg]}
-
 
 # ---------------------------------------------------------------------------
 # Node 2: evaluate confidence and decide whether to proceed
